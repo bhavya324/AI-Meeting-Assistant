@@ -5,14 +5,15 @@ import numpy as np
 from scipy.io.wavfile import write
 from flask import Flask, render_template, jsonify
 
-from langchain_community.chat_models import ChatOllama
+from langchain_ollama import ChatOllama
 from langchain_core.prompts import PromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 
 app = Flask(__name__)
 
-whisper_model = whisper.load_model("tiny")
-llm = ChatOllama(model="llama3")
+whisper_model = whisper.load_model("medium")
+llm = ChatOllama(model="qwen2.5:7b",
+                    temperature=0)
 
 is_recording = False
 audio_data = []
@@ -71,17 +72,37 @@ def stop():
 
         print("📝 Transcribing full audio...")
 
-        result = whisper_model.transcribe(file_path)
+        result = whisper_model.transcribe(
+           file_path,
+           language="hi",
+           fp16=False
+        )
         full_transcript = result["text"]
 
         print("📄 Transcript:", full_transcript)
 
         speaker_prompt = PromptTemplate.from_template(
             """
-            Identify speakers and format the conversation clearly.
+             Identify speakers in the transcript.
 
-            Text:
-            {text}
+                Rules:
+                - Keep the original spoken text exactly as it appears.
+                - Do not rewrite or shorten the original text.
+                - Add an English translation below each line.
+                - Format clearly using Speaker 1, Speaker 2, etc.
+                - If Hindi/Hinglish is present, translate it to natural English.
+                - Preserve names, times, and technical terms exactly.
+
+                Format example:
+                Speaker 1: कल हमारी 11 बजे मीटिंग है
+                English: Our meeting is at 11 o'clock tommorow.
+
+                Speaker 2: हम Python project discuss करेंगे
+                English: We will discuss the Python project.
+
+                Transcript:
+                {text}
+            
             """
         )
 
