@@ -1,0 +1,219 @@
+name: meeting-assistant
+
+services:
+  nginx:
+    image: nginx:1.25-alpine
+    container_name: saar-nginx
+    ports:
+      - "${APP_PORT:-3000}:80"
+    volumes:
+      - ./frontend/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+    networks:
+      - saar-network
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: saar-frontend
+    volumes:
+      - ./frontend/src:/app/src
+    networks:
+      - saar-network
+    restart: unless-stopped
+
+  backend:
+    image: meeting-assistant-backend:local
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: saar-backend
+    command:
+      - /bin/sh
+      - -c
+      - alembic upgrade head && uvicorn src.main:app --host 0.0.0.0 --port 8000 --workers 1
+    environment: &backend-environment
+      APP_ENV: development
+      APP_DEBUG: "true"
+      FRONTEND_URL: http://localhost:${APP_PORT:-3000}
+      BACKEND_URL: http://localhost:${APP_PORT:-3000}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-saar_admin}:${POSTGRES_PASSWORD:-local_saar_password}@postgres:5432/${POSTGRES_DB:-saar}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-saar}
+      POSTGRES_USER: ${POSTGRES_USER:-saar_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_saar_password}
+      REDIS_URL: redis://redis:6379/0
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      CHROMA_URL: http://chromadb:8000
+      CHROMA_HOST: chromadb
+      CHROMA_PORT: "8000"
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_HOST: ollama
+      OLLAMA_PORT: "11434"
+      LLM_MODEL: ${LLM_MODEL:-llama3.2:1b}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-nomic-embed-text}
+      WHISPER_MODEL: /app/models/whisper-hinglish
+      WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
+      WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
+      WHISPER_LANGUAGE: ${WHISPER_LANGUAGE:-hi}
+      JWT_PRIVATE_KEY_PATH: /app/keys/private.pem
+      JWT_PUBLIC_KEY_PATH: /app/keys/public.pem
+      UPLOAD_DIR: /app/data/uploads
+      AUDIO_DIR: /app/data/audio
+      TEMP_DIR: /app/data/temp
+      CORS_ORIGINS: http://localhost:${APP_PORT:-3000}
+    volumes:
+      - ./backend/src:/app/src
+      - ./backend/alembic:/app/alembic
+      - saar-uploads:/app/data/uploads
+      - saar-audio:/app/data/audio
+      - saar-temp:/app/data/temp
+      - saar-keys:/app/keys
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      chromadb:
+        condition: service_started
+    networks:
+      - saar-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx; r=httpx.get('http://localhost:8000/health'); r.raise_for_status()"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  worker:
+    image: meeting-assistant-backend:local
+    container_name: saar-worker
+    command: ["python", "-m", "arq", "src.workers.settings.WorkerSettings"]
+    environment: *backend-environment
+    volumes:
+      - ./backend/src:/app/src
+      - saar-uploads:/app/data/uploads
+      - saar-audio:/app/data/audio
+      - saar-temp:/app/data/temp
+      - saar-keys:/app/keys
+    depends_on:
+      backend:
+        condition: service_healthy
+      ollama-init:
+        condition: service_completed_successfully
+    networks:
+      - saar-network
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: saar-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-saar}
+      POSTGRES_USER: ${POSTGRES_USER:-saar_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_saar_password}
+    volumes:
+      # Use a local-only volume name so legacy company-connected setups cannot
+      # inject stale database credentials into this stack.
+      - saar-postgres-local-data:/var/lib/postgresql/data
+    networks:
+      - saar-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-saar_admin} -d ${POSTGRES_DB:-saar}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: saar-redis
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - saar-redis-data:/data
+    networks:
+      - saar-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  chromadb:
+    image: chromadb/chroma:0.4.24
+    container_name: saar-chromadb
+    environment:
+      IS_PERSISTENT: "TRUE"
+      ANONYMIZED_TELEMETRY: "FALSE"
+    volumes:
+      - saar-chroma-data:/chroma/chroma
+    networks:
+      - saar-network
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: saar-ollama
+    volumes:
+      - saar-ollama-data:/root/.ollama
+    networks:
+      - saar-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  ollama-init:
+    image: ollama/ollama:latest
+    container_name: saar-ollama-init
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - ollama pull "$${LLM_MODEL}" && ollama pull "$${EMBEDDING_MODEL}"
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      LLM_MODEL: ${LLM_MODEL:-llama3.2:1b}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-nomic-embed-text}
+    depends_on:
+      ollama:
+        condition: service_healthy
+    networks:
+      - saar-network
+    restart: "no"
+
+  adminer:
+    image: adminer:latest
+    container_name: saar-adminer
+    profiles: ["tools"]
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - saar-network
+
+volumes:
+  saar-postgres-local-data:
+  saar-redis-data:
+  saar-chroma-data:
+  saar-ollama-data:
+  saar-uploads:
+  saar-audio:
+  saar-temp:
+  saar-keys:
+
+networks:
+  saar-network:
+    driver: bridge
